@@ -95,8 +95,10 @@ float polygonSignedDistance(vec2 pPx) {
 
     minDist = min(minDist, distToSegment(pPx, a, b));
 
+    float dy = b.y - a.y;
+    float safeDy = abs(dy) < 1e-5 ? (dy < 0.0 ? -1e-5 : 1e-5) : dy;
     bool intersect = ((a.y > pPx.y) != (b.y > pPx.y)) &&
-      (pPx.x < (b.x - a.x) * (pPx.y - a.y) / (b.y - a.y + 1e-6) + a.x);
+      (pPx.x < (b.x - a.x) * (pPx.y - a.y) / safeDy + a.x);
     if (intersect) {
       inside = !inside;
     }
@@ -117,8 +119,10 @@ float topPolygonSignedDistance(vec2 pPx) {
 
     minDist = min(minDist, distToSegment(pPx, a, b));
 
+    float dy = b.y - a.y;
+    float safeDy = abs(dy) < 1e-5 ? (dy < 0.0 ? -1e-5 : 1e-5) : dy;
     bool intersect = ((a.y > pPx.y) != (b.y > pPx.y)) &&
-      (pPx.x < (b.x - a.x) * (pPx.y - a.y) / (b.y - a.y + 1e-6) + a.x);
+      (pPx.x < (b.x - a.x) * (pPx.y - a.y) / safeDy + a.x);
     if (intersect) {
       inside = !inside;
     }
@@ -139,8 +143,10 @@ float ringPolygonSignedDistance(vec2 pPx) {
 
     minDist = min(minDist, distToSegment(pPx, a, b));
 
+    float dy = b.y - a.y;
+    float safeDy = abs(dy) < 1e-5 ? (dy < 0.0 ? -1e-5 : 1e-5) : dy;
     bool intersect = ((a.y > pPx.y) != (b.y > pPx.y)) &&
-      (pPx.x < (b.x - a.x) * (pPx.y - a.y) / (b.y - a.y + 1e-6) + a.x);
+      (pPx.x < (b.x - a.x) * (pPx.y - a.y) / safeDy + a.x);
     if (intersect) {
       inside = !inside;
     }
@@ -706,11 +712,14 @@ void main() {
     }
   }
 
-  vec3 chromeRim = mix(vec3(0.82, 0.90, 1.0), iridescentFilm(v_screenUv.x * 1.4 + v_screenUv.y * 0.9 + u_time * 0.35), 0.52);
+  // Crisp frosted-glass optical hairlines for stacked portal tiers
+  vec3 primaryRim = vec3(0.96, 0.97, 1.0);
+  vec3 tier2Rim = vec3(1.0, 0.89, 0.68);
+  vec3 tier3Rim = vec3(0.58, 0.87, 1.0);
   finalColor +=
-    chromeRim * bottomEdge * 1.35 +
-    vec3(0.76, 0.48, 1.0) * topEdge * 1.2 +
-    vec3(0.32, 0.92, 1.0) * ringEdge * 1.2;
+    primaryRim * bottomEdge * 0.95 +
+    tier2Rim * topEdge * 0.82 +
+    tier3Rim * ringEdge * 0.85;
   outColor = vec4(clamp(finalColor, 0.0, 1.0), 1.0);
 }
 `;

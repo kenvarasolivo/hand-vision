@@ -14,13 +14,18 @@ const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/w
 const MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-const DROPOUT_GRACE_MS = 130;
+// Per-slot dropout grace: longer when bridging a single flipping hand in 2-hand mode
+const SINGLE_HAND_COAST_MS = 280;
+const ALL_HANDS_DROPOUT_GRACE_MS = 190;
+const MAX_COAST_DISPLACEMENT = 0.035;
 const MIN_ONSET_CONFIRM_FRAMES = 3;
-const MIN_HANDEDNESS_SCORE = 0.5;
+const SECOND_HAND_CONFIRM_FRAMES = 2;
+const MIN_ONSET_HANDEDNESS_SCORE = 0.38;
 
 // Thumb + Index Air-Pinch color switcher thresholds (blended 2D+3D palmScale-normalized)
 const PINCH_OPEN_RATIO = 0.56;
 const PINCH_TRIGGER_RATIO = 0.42;
+const PINCH_MAX_3D_RATIO = 0.6;
 const PINCH_RELEASE_RATIO = 0.5;
 const PINCH_SIMULTANEOUS_RATIO = 0.44;
 const PINCH_MIN_INDEX_WRIST_RATIO = 0.72;
@@ -69,12 +74,18 @@ interface Point3D {
 interface FingerMetrics {
   isFingerGun: boolean;
   thumbPulled: boolean;
-  /** True when the middle finger is extended (anchors the 2nd stacked rectangle in 4-Pt Box) */
+  /** True when the middle finger is clearly extended (onset for 2nd stacked rectangle) */
   middleExtended: boolean;
-  /** True when the ring finger is extended (anchors the 3rd stacked rectangle in 4-Pt Box) */
+  /** Relaxed hold threshold for middle finger extension during hand flips/turns */
+  middleSoftExtended: boolean;
+  /** True when the ring finger is clearly extended (onset for 3rd stacked rectangle) */
   ringExtended: boolean;
+  /** Relaxed hold threshold for ring finger extension during hand flips/turns */
+  ringSoftExtended: boolean;
   /** 3D/2D blended distance between Thumb Tip and Index Tip divided by palmScale */
   pinchRatio: number;
+  /** Pure 3D world distance between Thumb Tip and Index Tip divided by palmScale */
+  pinchRatio3D: number;
   /** 3D distance from Wrist to Index Tip divided by palmScale (guards against closed fists) */
   indexFromWristRatio: number;
 }
@@ -82,12 +93,35 @@ interface FingerMetrics {
 interface RawHand {
   landmarks: Point2D[];
   handedness: string;
+  handednessScore: number;
   mirroredWristX: number;
   palmCenter: Point2D;
+  palmScale2D: number;
   openness: number;
   /** Positive (+0.4..+1.0) = PALM facing forward; Negative = BACK of hand facing forward */
   palmFrontScore: number;
   fingers: FingerMetrics;
+}
+
+interface TrackedHandSlot {
+  hand: RawHand;
+  /** Glitch-suppressed, lightly smoothed 21-point landmarks in video normalized coords [0..1] */
+  smoothedLandmarks: Point2D[];
+  /** Estimated palm velocity in video normalized coords / second */
+  palmVelocity: Point2D;
+  /** Accumulated displacement applied while coasting across brief edge-on dropouts */
+  coastOffset: Point2D;
+  /** Timestamp (ms) of the last real MediaPipe detection matched to this slot */
+  lastSeenMs: number;
+  /** Consecutive camera frames matched to this slot */
+  confirmFrames: number;
+  /** True once confirmed (suppresses 1-2 frame phantom onset glitches) */
+  confirmed: boolean;
+  /** True while holding steady across a brief edge-on/flip dropout */
+  coasting: boolean;
+  /** Hysteresis-held finger states so stacked boxes don't flicker mid-flip */
+  middleExtendedHeld: boolean;
+  ringExtendedHeld: boolean;
 }
 
 interface StrangeSlotInternal {
@@ -114,6 +148,41 @@ function clamp(v: number, min: number, max: number): number {
 
 function dist3D(a: Point3D, b: Point3D): number {
   return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+function distAspect(a: Point2D, b: Point2D, aspect: number): number {
+  return Math.hypot((a.x - b.x) * aspect, a.y - b.y);
+}
+
+/**
+ * Velocity-adaptive exponential smoothing (One-Euro inspired):
+ * stays silky smooth when hands are steady, then automatically ramps up
+ * responsiveness during fast spins, turns, and wrist flips so box corners
+ * stay tightly locked to the fingertips.
+ */
+function adaptiveLerp(
+  prev: Point2D,
+  next: Point2D,
+  lerpBase: number,
+  dt: number,
+): void {
+  if (lerpBase >= 0.999) {
+    prev.x = next.x;
+    prev.y = next.y;
+    return;
+  }
+  const dist = Math.hypot(next.x - prev.x, next.y - prev.y);
+  const speed = dist / Math.max(dt, 0.008);
+  const speedFactor = clamp((speed - 0.15) / 1.4, 0, 1);
+  const maxBoost = clamp(lerpBase * 1.8, 0.15, 0.78);
+  const effectiveBase = clamp(
+    lerpBase + (1.0 - lerpBase) * speedFactor * maxBoost,
+    0.05,
+    0.96,
+  );
+  const alpha = 1.0 - Math.pow(1.0 - effectiveBase, dt * 60);
+  prev.x += (next.x - prev.x) * alpha;
+  prev.y += (next.y - prev.y) * alpha;
 }
 
 function computePalmCenter2D(lm: Point2D[]): Point2D {
@@ -178,15 +247,21 @@ function computePalmFrontScore(w: Point3D[], handedness: string): number {
 }
 
 /**
- * Anatomical & geometric sanity filter that rejects phantom detections on faces,
- * chins, necks, or background textures while letting real hands pass effortlessly.
+ * Two-tier anatomical & geometric sanity filter:
+ * - New detections (isContinuation = false) use stricter anti-face/phantom thresholds.
+ * - Already-tracked hands (isContinuation = true) relax handedness & foreshortening
+ *   checks so edge-on profiles, back-of-hand flips, and fast spins never drop out.
  */
 function isPlausibleRealHand(
   lm2D: Point2D[],
   w3D: Point3D[],
   handednessScore: number,
+  hasWorldLandmarks: boolean,
+  isContinuation: boolean,
 ): boolean {
-  if (handednessScore < MIN_HANDEDNESS_SCORE) {
+  // MediaPipe handedness confidence drops or flips during edge-on/back-of-hand turns,
+  // so never reject an already-tracked hand on handedness score alone.
+  if (!isContinuation && handednessScore < MIN_ONSET_HANDEDNESS_SCORE) {
     return false;
   }
 
@@ -203,19 +278,27 @@ function isPlausibleRealHand(
     if (p.y > maxY) maxY = p.y;
   }
   const span2D = Math.max(maxX - minX, maxY - minY);
-  if (span2D < 0.06 || span2D > 0.92) {
+  const minSpan = isContinuation ? 0.035 : 0.055;
+  const maxSpan = isContinuation ? 0.96 : 0.92;
+  if (span2D < minSpan || span2D > maxSpan) {
     return false;
   }
 
-  // 2. Check 3D anatomical palm proportions in worldLandmarks
-  const palmLen = dist3D(w3D[LM_WRIST], w3D[LM_MIDDLE_MCP]);
-  const knuckleSpan = dist3D(w3D[LM_INDEX_MCP], w3D[LM_PINKY_MCP]);
-  if (palmLen < 0.035 || palmLen > 0.17) {
-    return false;
-  }
-  const palmAspect = knuckleSpan / palmLen;
-  if (palmAspect < 0.35 || palmAspect > 1.45) {
-    return false;
+  // 2. Check 3D anatomical palm proportions in worldLandmarks (in meters)
+  if (hasWorldLandmarks) {
+    const palmLen = dist3D(w3D[LM_WRIST], w3D[LM_MIDDLE_MCP]);
+    const knuckleSpan = dist3D(w3D[LM_INDEX_MCP], w3D[LM_PINKY_MCP]);
+    const minPalmLen = isContinuation ? 0.02 : 0.03;
+    const maxPalmLen = isContinuation ? 0.22 : 0.18;
+    if (palmLen < minPalmLen || palmLen > maxPalmLen) {
+      return false;
+    }
+    const palmAspect = knuckleSpan / palmLen;
+    const minAspect = isContinuation ? 0.18 : 0.28;
+    const maxAspect = isContinuation ? 1.85 : 1.55;
+    if (palmAspect < minAspect || palmAspect > maxAspect) {
+      return false;
+    }
   }
 
   return true;
@@ -236,7 +319,9 @@ function analyzeFingers(w: Point3D[], lm2D: Point2D[], videoAspect: number): Fin
 
   const indexExtended = dIndex > dIndexPip * 1.05 && dIndex > palmScale * 1.18;
   const middleExtended = dMiddle > dMiddlePip * 1.03 && dMiddle > palmScale * 1.15;
+  const middleSoftExtended = dMiddle > dMiddlePip * 0.96 && dMiddle > palmScale * 1.02;
   const ringExtended = dRing > dRingPip * 1.03 && dRing > palmScale * 1.12;
+  const ringSoftExtended = dRing > dRingPip * 0.96 && dRing > palmScale * 1.0;
   const ringCurled = dRing < dRingPip * 1.12 || dRing < palmScale * 1.22;
   const pinkyCurled = dPinky < dPinkyPip * 1.12 || dPinky < palmScale * 1.1;
 
@@ -253,8 +338,8 @@ function analyzeFingers(w: Point3D[], lm2D: Point2D[], videoAspect: number): Fin
   const thumbPulled = thumbToIndexMcp < 0.78;
 
   // Blend aspect-corrected 2D image distance with 3D world distance:
-  // eliminates monocular Z-jitter when fingertips touch/occlude while still rejecting
-  // false 2D overlaps where thumb and index are far apart in depth.
+  // eliminates monocular Z-jitter when fingertips touch/occlude while keeping
+  // pure 3D pinchRatio3D available to reject edge-on 2D overlaps during hand flips.
   const pinchRatio3D = dist3D(w[LM_THUMB_TIP], w[LM_INDEX_TIP]) / palmScale;
   const palmScale2D = Math.max(
     Math.hypot(
@@ -275,8 +360,11 @@ function analyzeFingers(w: Point3D[], lm2D: Point2D[], videoAspect: number): Fin
     isFingerGun,
     thumbPulled,
     middleExtended,
+    middleSoftExtended,
     ringExtended,
+    ringSoftExtended,
     pinchRatio,
+    pinchRatio3D,
     indexFromWristRatio,
   };
 }
@@ -328,10 +416,11 @@ export class HandTrackerEngine {
   private activeDelegate: 'GPU' | 'CPU' = 'GPU';
   private lastVideoTime = -1;
   private lastTimestampMs = 0;
+  private lastVideoAspect = 16 / 9;
 
-  private rawHands: RawHand[] = [];
-  private lastSeenHandsMs = 0;
-  private onsetConfirmStreak = 0;
+  // Persistent 2-slot temporal hand tracker: preserves hand identity across 360° spins/turns
+  // and bridges brief single-hand edge-on flip dropouts without collapsing 4-pt rectangles.
+  private slots: [TrackedHandSlot | null, TrackedHandSlot | null] = [null, null];
   private poseHint = 'SHOW HANDS';
 
   // 4-point B&W box state (anatomical smoothed points: [A_Thumb, A_Index, B_Thumb, B_Index])
@@ -381,19 +470,24 @@ export class HandTrackerEngine {
 
     const vision = await FilesetResolver.forVisionTasks(WASM_URL);
 
-    // High-precision detection thresholds prevent phantom face/chin hits,
-    // while softer tracking confidence keeps locked hands smooth during fast movement.
+    // Lower presence & tracking thresholds let MediaPipe's ROI tracker hold lock
+    // continuously through edge-on 90° profiles, back-of-hand flips, and fast spins,
+    // while our two-tier plausibility & onset-confirmation filter blocks phantom face hits.
+    const commonOptions = {
+      runningMode: 'VIDEO' as const,
+      numHands: 2,
+      minHandDetectionConfidence: 0.42,
+      minHandPresenceConfidence: 0.25,
+      minTrackingConfidence: 0.22,
+    };
+
     try {
       this.landmarker = await HandLandmarker.createFromOptions(vision, {
         baseOptions: {
           modelAssetPath: MODEL_URL,
           delegate: 'GPU',
         },
-        runningMode: 'VIDEO',
-        numHands: 2,
-        minHandDetectionConfidence: 0.6,
-        minHandPresenceConfidence: 0.58,
-        minTrackingConfidence: 0.45,
+        ...commonOptions,
       });
       this.activeDelegate = 'GPU';
     } catch {
@@ -402,11 +496,7 @@ export class HandTrackerEngine {
           modelAssetPath: MODEL_URL,
           delegate: 'CPU',
         },
-        runningMode: 'VIDEO',
-        numHands: 2,
-        minHandDetectionConfidence: 0.6,
-        minHandPresenceConfidence: 0.58,
-        minTrackingConfidence: 0.45,
+        ...commonOptions,
       });
       this.activeDelegate = 'CPU';
     }
@@ -416,12 +506,357 @@ export class HandTrackerEngine {
     return this.activeDelegate;
   }
 
+  private getConfirmedSlots(): Array<{ slot: 0 | 1; state: TrackedHandSlot }> {
+    const out: Array<{ slot: 0 | 1; state: TrackedHandSlot }> = [];
+    if (this.slots[0]?.confirmed) out.push({ slot: 0, state: this.slots[0] });
+    if (this.slots[1]?.confirmed) out.push({ slot: 1, state: this.slots[1] });
+    return out;
+  }
+
+  private isNearAnyTrackedSlot(palmCenter: Point2D, videoAspect: number): boolean {
+    for (const s of [0, 1] as const) {
+      const slot = this.slots[s];
+      if (!slot) continue;
+      if (distAspect(palmCenter, slot.hand.palmCenter, videoAspect) < 0.38) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private deduplicateHands(extracted: RawHand[], videoAspect: number): RawHand[] {
+    if (extracted.length < 2) return extracted;
+    const a = extracted[0];
+    const b = extracted[1];
+    const refScale = Math.max(a.palmScale2D, b.palmScale2D, 0.04);
+    const palmDist = distAspect(a.palmCenter, b.palmCenter, videoAspect);
+    const wristDist = distAspect(a.landmarks[LM_WRIST], b.landmarks[LM_WRIST], videoAspect);
+
+    let tipDistSum = 0;
+    for (const idx of FINGERTIP_INDICES) {
+      tipDistSum += distAspect(a.landmarks[idx], b.landmarks[idx], videoAspect);
+    }
+    const avgTipDist = tipDistSum / FINGERTIP_INDICES.length;
+
+    // Require palm, wrist, AND fingertips to overlap before pruning so two real hands
+    // spinning close past each other are never merged into one.
+    if (
+      palmDist < refScale * 0.52 &&
+      wristDist < refScale * 0.52 &&
+      avgTipDist < refScale * 0.72
+    ) {
+      return a.handednessScore >= b.handednessScore ? [a] : [b];
+    }
+    return extracted;
+  }
+
+  private slotMatchCost(
+    det: RawHand,
+    slot: TrackedHandSlot,
+    nowMs: number,
+    videoAspect: number,
+  ): number {
+    const dtPred = clamp((nowMs - slot.lastSeenMs) / 1000, 0, 0.07);
+    const predPalm: Point2D = {
+      x: slot.hand.palmCenter.x + slot.palmVelocity.x * dtPred,
+      y: slot.hand.palmCenter.y + slot.palmVelocity.y * dtPred,
+    };
+    const palmCost = distAspect(det.palmCenter, predPalm, videoAspect);
+    const wristCost = distAspect(
+      det.landmarks[LM_WRIST],
+      slot.smoothedLandmarks[LM_WRIST],
+      videoAspect,
+    );
+    const anchorA: Point2D = {
+      x: (det.landmarks[LM_THUMB_TIP].x + det.landmarks[LM_INDEX_TIP].x) * 0.5,
+      y: (det.landmarks[LM_THUMB_TIP].y + det.landmarks[LM_INDEX_TIP].y) * 0.5,
+    };
+    const anchorB: Point2D = {
+      x: (slot.smoothedLandmarks[LM_THUMB_TIP].x + slot.smoothedLandmarks[LM_INDEX_TIP].x) * 0.5,
+      y: (slot.smoothedLandmarks[LM_THUMB_TIP].y + slot.smoothedLandmarks[LM_INDEX_TIP].y) * 0.5,
+    };
+    const anchorCost = distAspect(anchorA, anchorB, videoAspect);
+    return palmCost * 0.6 + wristCost * 0.25 + anchorCost * 0.15;
+  }
+
+  private updateSlotFromDetection(
+    slotIdx: 0 | 1,
+    det: RawHand,
+    nowMs: number,
+    videoAspect: number,
+    smoothing: number,
+    requiredConfirmFrames: number,
+  ): void {
+    const prev = this.slots[slotIdx];
+    if (!prev) {
+      this.slots[slotIdx] = {
+        hand: det,
+        smoothedLandmarks: det.landmarks.map((pt) => ({ x: pt.x, y: pt.y })),
+        palmVelocity: { x: 0, y: 0 },
+        coastOffset: { x: 0, y: 0 },
+        lastSeenMs: nowMs,
+        confirmFrames: 1,
+        confirmed: requiredConfirmFrames <= 1,
+        coasting: false,
+        middleExtendedHeld: det.fingers.middleExtended,
+        ringExtendedHeld: det.fingers.ringExtended,
+      };
+      return;
+    }
+
+    const frameDt = clamp((nowMs - prev.lastSeenMs) / 1000, 0.004, 0.16);
+    const wasCoasting = prev.coasting;
+
+    // Estimate damped palm velocity (reset on coast recovery to prevent slingshot)
+    let nextVx = 0;
+    let nextVy = 0;
+    if (!wasCoasting && frameDt < 0.1) {
+      const rawVx = (det.palmCenter.x - prev.hand.palmCenter.x) / frameDt;
+      const rawVy = (det.palmCenter.y - prev.hand.palmCenter.y) / frameDt;
+      const spd = Math.hypot(rawVx, rawVy);
+      const maxSpd = 2.2;
+      const scale = spd > maxSpd ? maxSpd / spd : 1;
+      nextVx = prev.palmVelocity.x * 0.55 + rawVx * scale * 0.45;
+      nextVy = prev.palmVelocity.y * 0.55 + rawVy * scale * 0.45;
+    }
+
+    // Lightly smooth 21 landmarks with velocity-adaptive alpha + 1-frame outlier dampener
+    // so edge-on single-frame MediaPipe spikes don't glitch the wireframe or rectangle.
+    const palmDelta = distAspect(det.palmCenter, prev.hand.palmCenter, videoAspect);
+    const refPalmScale = Math.max(det.palmScale2D, prev.hand.palmScale2D, 0.04);
+    const bypassSmoothing = smoothing >= 0.999;
+
+    const nextSmoothed: Point2D[] = new Array(21);
+    for (let i = 0; i < 21; i++) {
+      const prevPt = prev.smoothedLandmarks[i];
+      const targetPt = det.landmarks[i];
+      if (bypassSmoothing) {
+        nextSmoothed[i] = { x: targetPt.x, y: targetPt.y };
+        continue;
+      }
+
+      const ptDelta = distAspect(targetPt, prevPt, videoAspect);
+      const isSingleFrameOutlier =
+        !wasCoasting &&
+        frameDt < 0.08 &&
+        palmDelta < refPalmScale * 0.45 &&
+        ptDelta > Math.max(0.16, refPalmScale * 1.55);
+
+      let alpha: number;
+      if (isSingleFrameOutlier) {
+        alpha = 0.22;
+      } else {
+        const speed = ptDelta / frameDt;
+        const speedFactor = clamp((speed - 0.12) / 1.25, 0, 1);
+        alpha = 0.65 + speedFactor * 0.31;
+      }
+
+      nextSmoothed[i] = {
+        x: prevPt.x + (targetPt.x - prevPt.x) * alpha,
+        y: prevPt.y + (targetPt.y - prevPt.y) * alpha,
+      };
+    }
+
+    const nextConfirmFrames = Math.min(prev.confirmFrames + 1, MIN_ONSET_CONFIRM_FRAMES);
+    const nextConfirmed = prev.confirmed || nextConfirmFrames >= requiredConfirmFrames;
+
+    // Hysteresis on middle & ring extension keeps stacked boxes steady while turning hands
+    const middleExtendedHeld = prev.middleExtendedHeld
+      ? det.fingers.middleSoftExtended
+      : det.fingers.middleExtended;
+    const ringExtendedHeld = prev.ringExtendedHeld
+      ? det.fingers.ringSoftExtended
+      : det.fingers.ringExtended;
+
+    this.slots[slotIdx] = {
+      hand: det,
+      smoothedLandmarks: nextSmoothed,
+      palmVelocity: { x: nextVx, y: nextVy },
+      coastOffset: { x: 0, y: 0 },
+      lastSeenMs: nowMs,
+      confirmFrames: nextConfirmFrames,
+      confirmed: nextConfirmed,
+      coasting: false,
+      middleExtendedHeld,
+      ringExtendedHeld,
+    };
+  }
+
+  private markSlotMissed(slotIdx: 0 | 1): void {
+    const slot = this.slots[slotIdx];
+    if (!slot) return;
+    if (!slot.confirmed) {
+      // Never coast unconfirmed onset detections (strict anti-phantom protection)
+      this.slots[slotIdx] = null;
+      return;
+    }
+    slot.coasting = true;
+  }
+
+  private ingestDetections(
+    extracted: RawHand[],
+    nowMs: number,
+    videoAspect: number,
+    smoothing: number,
+  ): void {
+    const hadAnyConfirmed = Boolean(this.slots[0]?.confirmed || this.slots[1]?.confirmed);
+    const reqConfirm = hadAnyConfirmed ? SECOND_HAND_CONFIRM_FRAMES : MIN_ONSET_CONFIRM_FRAMES;
+
+    if (extracted.length === 0) {
+      this.markSlotMissed(0);
+      this.markSlotMissed(1);
+      return;
+    }
+
+    const s0 = this.slots[0];
+    const s1 = this.slots[1];
+
+    if (extracted.length >= 2) {
+      const d0 = extracted[0];
+      const d1 = extracted[1];
+
+      if (s0 && s1) {
+        // Optimal 2x2 temporal matching: preserves hand identity through full 360° spins
+        // and horizontal wrist crossings without ever swapping left/right corners!
+        const directCost =
+          this.slotMatchCost(d0, s0, nowMs, videoAspect) +
+          this.slotMatchCost(d1, s1, nowMs, videoAspect);
+        const swappedCost =
+          this.slotMatchCost(d0, s1, nowMs, videoAspect) +
+          this.slotMatchCost(d1, s0, nowMs, videoAspect);
+
+        if (directCost <= swappedCost) {
+          this.updateSlotFromDetection(0, d0, nowMs, videoAspect, smoothing, reqConfirm);
+          this.updateSlotFromDetection(1, d1, nowMs, videoAspect, smoothing, reqConfirm);
+        } else {
+          this.updateSlotFromDetection(0, d1, nowMs, videoAspect, smoothing, reqConfirm);
+          this.updateSlotFromDetection(1, d0, nowMs, videoAspect, smoothing, reqConfirm);
+        }
+      } else if (s0 && !s1) {
+        const c0 = this.slotMatchCost(d0, s0, nowMs, videoAspect);
+        const c1 = this.slotMatchCost(d1, s0, nowMs, videoAspect);
+        if (c0 <= c1) {
+          this.updateSlotFromDetection(0, d0, nowMs, videoAspect, smoothing, reqConfirm);
+          this.updateSlotFromDetection(1, d1, nowMs, videoAspect, smoothing, reqConfirm);
+        } else {
+          this.updateSlotFromDetection(0, d1, nowMs, videoAspect, smoothing, reqConfirm);
+          this.updateSlotFromDetection(1, d0, nowMs, videoAspect, smoothing, reqConfirm);
+        }
+      } else if (!s0 && s1) {
+        const c0 = this.slotMatchCost(d0, s1, nowMs, videoAspect);
+        const c1 = this.slotMatchCost(d1, s1, nowMs, videoAspect);
+        if (c0 <= c1) {
+          this.updateSlotFromDetection(1, d0, nowMs, videoAspect, smoothing, reqConfirm);
+          this.updateSlotFromDetection(0, d1, nowMs, videoAspect, smoothing, reqConfirm);
+        } else {
+          this.updateSlotFromDetection(1, d1, nowMs, videoAspect, smoothing, reqConfirm);
+          this.updateSlotFromDetection(0, d0, nowMs, videoAspect, smoothing, reqConfirm);
+        }
+      } else {
+        // Fresh 2-hand acquisition: initialize slot 0 = leftmost, slot 1 = rightmost
+        const [leftHand, rightHand] =
+          d0.mirroredWristX <= d1.mirroredWristX ? [d0, d1] : [d1, d0];
+        this.updateSlotFromDetection(0, leftHand, nowMs, videoAspect, smoothing, reqConfirm);
+        this.updateSlotFromDetection(1, rightHand, nowMs, videoAspect, smoothing, reqConfirm);
+      }
+      return;
+    }
+
+    // Single detection case
+    const d0 = extracted[0];
+    if (s0 && s1) {
+      const c0 = this.slotMatchCost(d0, s0, nowMs, videoAspect);
+      const c1 = this.slotMatchCost(d0, s1, nowMs, videoAspect);
+      if (c0 <= c1) {
+        this.updateSlotFromDetection(0, d0, nowMs, videoAspect, smoothing, reqConfirm);
+        this.markSlotMissed(1);
+      } else {
+        this.updateSlotFromDetection(1, d0, nowMs, videoAspect, smoothing, reqConfirm);
+        this.markSlotMissed(0);
+      }
+    } else if (s0) {
+      const dist = this.slotMatchCost(d0, s0, nowMs, videoAspect);
+      if (dist < 0.34 || !s0.confirmed) {
+        this.updateSlotFromDetection(0, d0, nowMs, videoAspect, smoothing, reqConfirm);
+      } else {
+        // Hand appeared on opposite side while slot 0 disappeared -> place in slot 1, coast slot 0 briefly
+        this.markSlotMissed(0);
+        this.updateSlotFromDetection(1, d0, nowMs, videoAspect, smoothing, reqConfirm);
+      }
+    } else if (s1) {
+      const dist = this.slotMatchCost(d0, s1, nowMs, videoAspect);
+      if (dist < 0.34 || !s1.confirmed) {
+        this.updateSlotFromDetection(1, d0, nowMs, videoAspect, smoothing, reqConfirm);
+      } else {
+        this.markSlotMissed(1);
+        this.updateSlotFromDetection(0, d0, nowMs, videoAspect, smoothing, reqConfirm);
+      }
+    } else {
+      const targetSlot: 0 | 1 = d0.mirroredWristX < 0.5 ? 0 : 1;
+      this.updateSlotFromDetection(targetSlot, d0, nowMs, videoAspect, smoothing, reqConfirm);
+    }
+  }
+
+  private advanceCoastingSlots(nowMs: number, dt: number): void {
+    const hasLiveConfirmed =
+      Boolean(this.slots[0]?.confirmed && !this.slots[0]?.coasting) ||
+      Boolean(this.slots[1]?.confirmed && !this.slots[1]?.coasting);
+    const graceMs = hasLiveConfirmed ? SINGLE_HAND_COAST_MS : ALL_HANDS_DROPOUT_GRACE_MS;
+
+    for (const s of [0, 1] as const) {
+      const slot = this.slots[s];
+      if (!slot || !slot.coasting) continue;
+
+      if (!slot.confirmed) {
+        this.slots[s] = null;
+        continue;
+      }
+
+      const elapsedMs = nowMs - slot.lastSeenMs;
+      if (elapsedMs > graceMs) {
+        this.slots[s] = null;
+        continue;
+      }
+
+      // Gently coast with heavily damped velocity (clamped to MAX_COAST_DISPLACEMENT)
+      // so a flipping hand bridges edge-on frames seamlessly without ever flying off.
+      const decay = Math.exp(-(elapsedMs / 1000) * 14);
+      let stepX = slot.palmVelocity.x * dt * decay;
+      let stepY = slot.palmVelocity.y * dt * decay;
+
+      const nextOffX = slot.coastOffset.x + stepX;
+      const nextOffY = slot.coastOffset.y + stepY;
+      const nextOffLen = Math.hypot(nextOffX, nextOffY);
+      if (nextOffLen > MAX_COAST_DISPLACEMENT) {
+        const clampedX = (nextOffX / nextOffLen) * MAX_COAST_DISPLACEMENT;
+        const clampedY = (nextOffY / nextOffLen) * MAX_COAST_DISPLACEMENT;
+        stepX = clampedX - slot.coastOffset.x;
+        stepY = clampedY - slot.coastOffset.y;
+      }
+
+      if (Math.abs(stepX) > 1e-6 || Math.abs(stepY) > 1e-6) {
+        slot.coastOffset.x += stepX;
+        slot.coastOffset.y += stepY;
+        slot.hand.palmCenter.x = clamp(slot.hand.palmCenter.x + stepX, -0.15, 1.15);
+        slot.hand.palmCenter.y = clamp(slot.hand.palmCenter.y + stepY, -0.15, 1.15);
+        for (let i = 0; i < 21; i++) {
+          const p = slot.smoothedLandmarks[i];
+          p.x = clamp(p.x + stepX, -0.15, 1.15);
+          p.y = clamp(p.y + stepY, -0.15, 1.15);
+        }
+        slot.hand.mirroredWristX = 1.0 - slot.smoothedLandmarks[LM_WRIST].x;
+      }
+    }
+  }
+
   public update(
     video: HTMLVideoElement,
     nowMs: number,
     cover: CoverTransform,
     options: TrackerUpdateOptions,
   ): PortalGeometry {
+    const dt = clamp(options.dt, 0.001, 0.1);
+
     if (
       this.landmarker &&
       video.readyState >= 2 &&
@@ -433,6 +868,9 @@ export class HandTrackerEngine {
       const safeTimestamp = Math.max(nowMs, this.lastTimestampMs + 1);
       this.lastTimestampMs = safeTimestamp;
 
+      const videoAspect = video.videoWidth / Math.max(video.videoHeight, 1);
+      this.lastVideoAspect = videoAspect;
+
       const result = this.landmarker.detectForVideo(video, safeTimestamp);
       const extracted: RawHand[] = [];
 
@@ -441,10 +879,10 @@ export class HandTrackerEngine {
           const lm = result.landmarks[i];
           if (lm.length < 21) continue;
 
-          const world =
-            result.worldLandmarks && result.worldLandmarks[i]?.length >= 21
-              ? result.worldLandmarks[i]
-              : lm;
+          const hasWorld = Boolean(
+            result.worldLandmarks && result.worldLandmarks[i]?.length >= 21,
+          );
+          const world = hasWorld ? result.worldLandmarks[i] : lm;
 
           const points2D = lm.map((pt) => ({ x: pt.x, y: pt.y }));
           const points3D: Point3D[] = world.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z }));
@@ -453,21 +891,36 @@ export class HandTrackerEngine {
           const handedness = handednessEntry?.categoryName ?? `Hand ${i + 1}`;
           const handednessScore = handednessEntry?.score ?? 0;
 
-          if (!isPlausibleRealHand(points2D, points3D, handednessScore)) {
+          const palmCenter = computePalmCenter2D(points2D);
+          const isContinuation = this.isNearAnyTrackedSlot(palmCenter, videoAspect);
+
+          if (
+            !isPlausibleRealHand(
+              points2D,
+              points3D,
+              handednessScore,
+              hasWorld,
+              isContinuation,
+            )
+          ) {
             continue;
           }
 
-          const palmCenter = computePalmCenter2D(points2D);
+          const palmScale2D = Math.max(
+            distAspect(points2D[LM_WRIST], points2D[LM_MIDDLE_MCP], videoAspect),
+            0.02,
+          );
           const openness = computeHandOpenness3D(points3D);
           const palmFrontScore = computePalmFrontScore(points3D, handedness);
-          const videoAspect = video.videoWidth / Math.max(video.videoHeight, 1);
           const fingers = analyzeFingers(points3D, points2D, videoAspect);
 
           extracted.push({
             landmarks: points2D,
             handedness,
+            handednessScore,
             mirroredWristX: 1.0 - lm[LM_WRIST].x,
             palmCenter,
+            palmScale2D,
             openness,
             palmFrontScore,
             fingers,
@@ -475,57 +928,12 @@ export class HandTrackerEngine {
         }
       }
 
-      // Deduplicate ghost double-detection of a single physical hand
-      if (extracted.length === 2) {
-        const a = extracted[0];
-        const b = extracted[1];
-        const scaleA = Math.hypot(
-          a.landmarks[LM_WRIST].x - a.landmarks[LM_MIDDLE_MCP].x,
-          a.landmarks[LM_WRIST].y - a.landmarks[LM_MIDDLE_MCP].y,
-        );
-        const scaleB = Math.hypot(
-          b.landmarks[LM_WRIST].x - b.landmarks[LM_MIDDLE_MCP].x,
-          b.landmarks[LM_WRIST].y - b.landmarks[LM_MIDDLE_MCP].y,
-        );
-        const refScale = Math.max(scaleA, scaleB, 0.04);
-        const palmDist = Math.hypot(
-          a.palmCenter.x - b.palmCenter.x,
-          a.palmCenter.y - b.palmCenter.y,
-        );
-        const wristDist = Math.hypot(
-          a.landmarks[LM_WRIST].x - b.landmarks[LM_WRIST].x,
-          a.landmarks[LM_WRIST].y - b.landmarks[LM_WRIST].y,
-        );
-        if (palmDist < refScale * 0.65 && wristDist < refScale * 0.65) {
-          extracted.pop();
-        }
-      }
-
-      if (extracted.length > 0) {
-        extracted.sort((a, b) => a.mirroredWristX - b.mirroredWristX);
-
-        // Require 3 consecutive confirmed frames when appearing from 0 hands
-        // so 1-2 frame phantom face glitches never flash or trigger effects!
-        if (this.rawHands.length === 0) {
-          this.onsetConfirmStreak += 1;
-          if (this.onsetConfirmStreak >= MIN_ONSET_CONFIRM_FRAMES) {
-            this.rawHands = extracted;
-            this.lastSeenHandsMs = nowMs;
-          }
-        } else {
-          this.onsetConfirmStreak = MIN_ONSET_CONFIRM_FRAMES;
-          this.rawHands = extracted;
-          this.lastSeenHandsMs = nowMs;
-        }
-      } else {
-        this.onsetConfirmStreak = 0;
-        if (nowMs - this.lastSeenHandsMs > DROPOUT_GRACE_MS) {
-          this.rawHands = [];
-        }
-      }
+      const deduped = this.deduplicateHands(extracted, this.lastVideoAspect);
+      this.ingestDetections(deduped, nowMs, this.lastVideoAspect, options.smoothing);
     }
 
-    const dt = clamp(options.dt, 0.001, 0.1);
+    this.advanceCoastingSlots(nowMs, dt);
+
     const lerpBase = clamp(options.smoothing, 0.05, 1.0);
     const lerpAlpha = lerpBase >= 0.999 ? 1.0 : 1.0 - Math.pow(1.0 - lerpBase, dt * 60);
 
@@ -534,7 +942,7 @@ export class HandTrackerEngine {
 
     // Strictly update ONLY the selected studio mode (zero cross-mode conflicts!)
     const mode = options.studioMode;
-    this.updateBoxChannel(mode === 'box', dt, lerpAlpha);
+    this.updateBoxChannel(mode === 'box', dt, lerpBase);
     this.updateDualStrangeChannels(
       mode === 'strange',
       dt,
@@ -571,15 +979,19 @@ export class HandTrackerEngine {
       return;
     }
 
-    const slotHands: [RawHand | null, RawHand | null] = [null, null];
-    for (const { slot, hand } of this.assignHandSlots()) {
-      slotHands[slot] = hand;
+    const slotStates: [TrackedHandSlot | null, TrackedHandSlot | null] = [null, null];
+    for (const { slot, state } of this.assignHandSlots()) {
+      // Ignore coasting hands so brief edge-on flips never ghost-trigger a pinch
+      if (!state.coasting) {
+        slotStates[slot] = state;
+      }
     }
 
-    const isValidPinch = (hand: RawHand | null, threshold: number): boolean =>
-      !!hand &&
-      hand.fingers.pinchRatio < threshold &&
-      hand.fingers.indexFromWristRatio >= PINCH_MIN_INDEX_WRIST_RATIO;
+    const isValidPinch = (st: TrackedHandSlot | null, threshold: number): boolean =>
+      !!st &&
+      st.hand.fingers.pinchRatio < threshold &&
+      st.hand.fingers.pinchRatio3D < PINCH_MAX_3D_RATIO &&
+      st.hand.fingers.indexFromWristRatio >= PINCH_MIN_INDEX_WRIST_RATIO;
 
     const cancelBothPinches = () => {
       this.pendingPinchSlot = null;
@@ -600,8 +1012,8 @@ export class HandTrackerEngine {
 
       // Disarm the other hand if it is not clearly open so it cannot ghost-fire after cooldown
       const other: 0 | 1 = slot === 0 ? 1 : 0;
-      const otherHand = slotHands[other];
-      if (!otherHand || otherHand.fingers.pinchRatio <= PINCH_OPEN_RATIO) {
+      const otherState = slotStates[other];
+      if (!otherState || otherState.hand.fingers.pinchRatio <= PINCH_OPEN_RATIO) {
         this.pinchArmed[other] = false;
         this.pinchArmTimer[other] = 0;
       }
@@ -609,8 +1021,8 @@ export class HandTrackerEngine {
 
     // 1. Update per-hand arming state with brief dropout grace
     for (const s of [0, 1] as const) {
-      const h = slotHands[s];
-      if (!h) {
+      const st = slotStates[s];
+      if (!st) {
         this.pinchAbsenceTimer[s] += dt;
         if (this.pinchAbsenceTimer[s] >= PINCH_ABSENCE_RESET_SEC) {
           this.pinchArmed[s] = false;
@@ -624,7 +1036,7 @@ export class HandTrackerEngine {
       }
 
       this.pinchAbsenceTimer[s] = 0;
-      const { pinchRatio } = h.fingers;
+      const { pinchRatio } = st.hand.fingers;
 
       if (pinchRatio > PINCH_OPEN_RATIO) {
         // Thumb & Index clearly apart -> arm this hand once held open briefly
@@ -646,19 +1058,20 @@ export class HandTrackerEngine {
     if (this.pendingPinchSlot !== null) {
       const slot = this.pendingPinchSlot;
       const other: 0 | 1 = slot === 0 ? 1 : 0;
-      const h = slotHands[slot];
-      const otherHand = slotHands[other];
+      const st = slotStates[slot];
+      const otherState = slotStates[other];
 
       if (
         this.pinchArmed[other] &&
-        otherHand &&
-        otherHand.fingers.pinchRatio < PINCH_SIMULTANEOUS_RATIO
+        otherState &&
+        otherState.hand.fingers.pinchRatio < PINCH_SIMULTANEOUS_RATIO &&
+        otherState.hand.fingers.pinchRatio3D < PINCH_MAX_3D_RATIO
       ) {
         cancelBothPinches();
         return;
       }
 
-      if (h && h.fingers.indexFromWristRatio < PINCH_MIN_INDEX_WRIST_RATIO) {
+      if (st && st.hand.fingers.indexFromWristRatio < PINCH_MIN_INDEX_WRIST_RATIO) {
         this.pendingPinchSlot = null;
         this.pendingPinchTimer = 0;
         this.pinchArmed[slot] = false;
@@ -670,7 +1083,7 @@ export class HandTrackerEngine {
 
       // Support ultra-fast taps (released before 60ms) as well as held pinches
       if (
-        (h && h.fingers.pinchRatio > PINCH_RELEASE_RATIO) ||
+        (st && st.hand.fingers.pinchRatio > PINCH_RELEASE_RATIO) ||
         this.pendingPinchTimer >= PINCH_CONFIRM_SEC
       ) {
         firePinchStep(slot);
@@ -680,9 +1093,9 @@ export class HandTrackerEngine {
 
     // 3. Detect fresh pinch onset on armed hands
     const leftPinched =
-      this.pinchArmed[0] && isValidPinch(slotHands[0], PINCH_TRIGGER_RATIO);
+      this.pinchArmed[0] && isValidPinch(slotStates[0], PINCH_TRIGGER_RATIO);
     const rightPinched =
-      this.pinchArmed[1] && isValidPinch(slotHands[1], PINCH_TRIGGER_RATIO);
+      this.pinchArmed[1] && isValidPinch(slotStates[1], PINCH_TRIGGER_RATIO);
 
     if (leftPinched && rightPinched) {
       cancelBothPinches();
@@ -692,8 +1105,9 @@ export class HandTrackerEngine {
     if (leftPinched) {
       if (
         this.pinchArmed[1] &&
-        slotHands[1] &&
-        slotHands[1].fingers.pinchRatio < PINCH_SIMULTANEOUS_RATIO
+        slotStates[1] &&
+        slotStates[1].hand.fingers.pinchRatio < PINCH_SIMULTANEOUS_RATIO &&
+        slotStates[1].hand.fingers.pinchRatio3D < PINCH_MAX_3D_RATIO
       ) {
         cancelBothPinches();
       } else {
@@ -703,8 +1117,9 @@ export class HandTrackerEngine {
     } else if (rightPinched) {
       if (
         this.pinchArmed[0] &&
-        slotHands[0] &&
-        slotHands[0].fingers.pinchRatio < PINCH_SIMULTANEOUS_RATIO
+        slotStates[0] &&
+        slotStates[0].hand.fingers.pinchRatio < PINCH_SIMULTANEOUS_RATIO &&
+        slotStates[0].hand.fingers.pinchRatio3D < PINCH_MAX_3D_RATIO
       ) {
         cancelBothPinches();
       } else {
@@ -714,32 +1129,31 @@ export class HandTrackerEngine {
     }
   }
 
-  private assignHandSlots(): Array<{ slot: 0 | 1; hand: RawHand }> {
-    if (this.rawHands.length >= 2) {
+  private assignHandSlots(): Array<{ slot: 0 | 1; state: TrackedHandSlot }> {
+    const confirmed = this.getConfirmedSlots();
+    if (confirmed.length >= 2) {
       this.lastSingleHandSlot = null;
-      return [
-        { slot: 0, hand: this.rawHands[0] },
-        { slot: 1, hand: this.rawHands[1] },
-      ];
+      return confirmed;
     }
-    if (this.rawHands.length === 1) {
-      const h = this.rawHands[0];
-      // Initialize directly from screen half on entry, then apply deadband hysteresis
+    if (confirmed.length === 1) {
+      const st = confirmed[0].state;
+      // Initialize from screen half on single-hand entry, then apply deadband hysteresis
       if (this.lastSingleHandSlot === null) {
-        this.lastSingleHandSlot = h.mirroredWristX < 0.5 ? 0 : 1;
-      } else if (h.mirroredWristX < 0.44) {
+        this.lastSingleHandSlot = st.hand.mirroredWristX < 0.5 ? 0 : 1;
+      } else if (st.hand.mirroredWristX < 0.44) {
         this.lastSingleHandSlot = 0;
-      } else if (h.mirroredWristX > 0.56) {
+      } else if (st.hand.mirroredWristX > 0.56) {
         this.lastSingleHandSlot = 1;
       }
-      return [{ slot: this.lastSingleHandSlot, hand: h }];
+      return [{ slot: this.lastSingleHandSlot, state: st }];
     }
     this.lastSingleHandSlot = null;
     return [];
   }
 
   private updatePoseHint(mode: StudioMode): void {
-    const n = this.rawHands.length;
+    const confirmed = this.getConfirmedSlots();
+    const n = confirmed.length;
     if (n === 0) {
       this.poseHint = 'SHOW HANDS';
       return;
@@ -761,10 +1175,10 @@ export class HandTrackerEngine {
     }
 
     if (mode === 'strange') {
-      const activeCount = this.rawHands.filter(
-        (h) => h.palmFrontScore >= 0.4 && h.openness > 0.32,
+      const activeCount = confirmed.filter(
+        ({ state }) => state.hand.palmFrontScore >= 0.4 && state.hand.openness > 0.32,
       ).length;
-      const anyBack = this.rawHands.some((h) => h.palmFrontScore <= -0.25);
+      const anyBack = confirmed.some(({ state }) => state.hand.palmFrontScore <= -0.25);
       if (activeCount === 2) {
         this.poseHint = 'DUAL PORTALS · L/R PINCH = COLOR';
       } else if (activeCount === 1) {
@@ -784,7 +1198,7 @@ export class HandTrackerEngine {
     }
 
     // Gun mode
-    const guns = this.rawHands.filter((h) => h.fingers.isFingerGun);
+    const guns = confirmed.filter(({ state }) => state.hand.fingers.isFingerGun);
     if (guns.length >= 2) {
       this.poseHint = 'DUAL GUNS LOCKED · DROP THUMB TO FIRE';
     } else if (guns.length === 1) {
@@ -794,35 +1208,34 @@ export class HandTrackerEngine {
     }
   }
 
-  private updateBoxChannel(active: boolean, dt: number, lerpAlpha: number): void {
-    const handCount = this.rawHands.length;
+  private updateBoxChannel(active: boolean, dt: number, lerpBase: number): void {
+    const s0 = this.slots[0]?.confirmed ? this.slots[0] : null;
+    const s1 = this.slots[1]?.confirmed ? this.slots[1] : null;
 
     let targetVideoVerts: Point2D[] | null = null;
     let targetMiddleVerts: Point2D[] | null = null;
     let targetRingVerts: Point2D[] | null = null;
     if (active) {
-      if (handCount >= 2) {
-        const hA = this.rawHands[0];
-        const hB = this.rawHands[1];
-        const handA = hA.landmarks;
-        const handB = hB.landmarks;
-        // Fixed anatomical order: [Left_Thumb, Left_Index, Right_Thumb, Right_Index]
+      if (s0 && s1) {
+        const handA = s0.smoothedLandmarks;
+        const handB = s1.smoothedLandmarks;
+        // Stable slot-locked anatomical order: [Slot0_Thumb, Slot0_Index, Slot1_Thumb, Slot1_Index]
         targetVideoVerts = [
           handA[LM_THUMB_TIP],
           handA[LM_INDEX_TIP],
           handB[LM_THUMB_TIP],
           handB[LM_INDEX_TIP],
         ];
-        // 2nd stacked rectangle activates when both hands extend their middle finger
-        if (hA.fingers.middleExtended && hB.fingers.middleExtended) {
+        // 2nd stacked rectangle activates when both hands extend their middle finger (with flip hysteresis)
+        if (s0.middleExtendedHeld && s1.middleExtendedHeld) {
           targetMiddleVerts = [handA[LM_MIDDLE_TIP], handB[LM_MIDDLE_TIP]];
           // 3rd stacked rectangle activates on top when both hands also extend their ring finger
-          if (hA.fingers.ringExtended && hB.fingers.ringExtended) {
+          if (s0.ringExtendedHeld && s1.ringExtendedHeld) {
             targetRingVerts = [handA[LM_RING_TIP], handB[LM_RING_TIP]];
           }
         }
-      } else if (handCount === 1) {
-        const hand = this.rawHands[0].landmarks;
+      } else if (s0 || s1) {
+        const hand = (s0 ?? s1)!.smoothedLandmarks;
         targetVideoVerts = [
           hand[LM_THUMB_TIP],
           hand[LM_INDEX_TIP],
@@ -838,10 +1251,7 @@ export class HandTrackerEngine {
 
       if (canInterpolate) {
         for (let i = 0; i < targetVideoVerts.length; i++) {
-          const prev = this.smoothedVideoVertices[i];
-          const next = targetVideoVerts[i];
-          prev.x += (next.x - prev.x) * lerpAlpha;
-          prev.y += (next.y - prev.y) * lerpAlpha;
+          adaptiveLerp(this.smoothedVideoVertices[i], targetVideoVerts[i], lerpBase, dt);
         }
       } else {
         this.smoothedVideoVertices = targetVideoVerts.map((p) => ({ x: p.x, y: p.y }));
@@ -862,10 +1272,7 @@ export class HandTrackerEngine {
 
       if (canInterpolateTop) {
         for (let i = 0; i < 2; i++) {
-          const prev = this.smoothedMiddleVertices[i];
-          const next = targetMiddleVerts[i];
-          prev.x += (next.x - prev.x) * lerpAlpha;
-          prev.y += (next.y - prev.y) * lerpAlpha;
+          adaptiveLerp(this.smoothedMiddleVertices[i], targetMiddleVerts[i], lerpBase, dt);
         }
       } else {
         this.smoothedMiddleVertices = targetMiddleVerts.map((p) => ({ x: p.x, y: p.y }));
@@ -884,10 +1291,7 @@ export class HandTrackerEngine {
 
       if (canInterpolateRing) {
         for (let i = 0; i < 2; i++) {
-          const prev = this.smoothedRingVertices[i];
-          const next = targetRingVerts[i];
-          prev.x += (next.x - prev.x) * lerpAlpha;
-          prev.y += (next.y - prev.y) * lerpAlpha;
+          adaptiveLerp(this.smoothedRingVertices[i], targetRingVerts[i], lerpBase, dt);
         }
       } else {
         this.smoothedRingVertices = targetRingVerts.map((p) => ({ x: p.x, y: p.y }));
@@ -913,16 +1317,18 @@ export class HandTrackerEngine {
     const scaleX = viewportWidth / minDim;
     const scaleY = viewportHeight / minDim;
 
-    const slotHands: [RawHand | null, RawHand | null] = [null, null];
+    const slotStates: [TrackedHandSlot | null, TrackedHandSlot | null] = [null, null];
     if (active) {
-      for (const { slot, hand } of this.assignHandSlots()) {
-        slotHands[slot] = hand;
+      for (const { slot, state } of this.assignHandSlots()) {
+        slotStates[slot] = state;
       }
     }
 
     for (const slotIdx of [0, 1] as const) {
       const st = this.strangeSlots[slotIdx];
-      const h = slotHands[slotIdx];
+      const slotState = slotStates[slotIdx];
+      const h = slotState?.hand ?? null;
+      const lm = slotState?.smoothedLandmarks ?? null;
 
       let targetCenter: Point2D | null = null;
       let targetRadius = 0;
@@ -930,19 +1336,11 @@ export class HandTrackerEngine {
       let energyBoost = 0;
 
       // Doctor Strange triggers independently on EACH hand whose PALM faces forward & is open!
-      if (h && h.palmFrontScore >= 0.4 && h.openness > 0.3) {
+      if (h && lm && h.palmFrontScore >= 0.4 && h.openness > 0.3) {
         targetCenter = h.palmCenter;
 
-        const pWrist = videoLandmarkToScreen(
-          h.landmarks[LM_WRIST].x,
-          h.landmarks[LM_WRIST].y,
-          cover,
-        );
-        const pMid = videoLandmarkToScreen(
-          h.landmarks[LM_MIDDLE_TIP].x,
-          h.landmarks[LM_MIDDLE_TIP].y,
-          cover,
-        );
+        const pWrist = videoLandmarkToScreen(lm[LM_WRIST].x, lm[LM_WRIST].y, cover);
+        const pMid = videoLandmarkToScreen(lm[LM_MIDDLE_TIP].x, lm[LM_MIDDLE_TIP].y, cover);
         const handSpan = Math.hypot((pMid.x - pWrist.x) * scaleX, (pMid.y - pWrist.y) * scaleY);
 
         targetRadius = clamp(handSpan * 0.72 * (0.72 + h.openness * 0.45), 0.08, 0.34);
@@ -993,10 +1391,13 @@ export class HandTrackerEngine {
     let targetAlpha = 0;
     let energyBoost = 0;
 
+    const s0 = this.slots[0]?.confirmed ? this.slots[0] : null;
+    const s1 = this.slots[1]?.confirmed ? this.slots[1] : null;
+
     // Strictly 2 hands! Scales smaller and bigger according to the gap between both palms.
-    if (active && this.rawHands.length >= 2) {
-      const hA = this.rawHands[0];
-      const hB = this.rawHands[1];
+    if (active && s0 && s1) {
+      const hA = s0.hand;
+      const hB = s1.hand;
 
       targetCenter = {
         x: (hA.palmCenter.x + hB.palmCenter.x) * 0.5,
@@ -1121,10 +1522,14 @@ export class HandTrackerEngine {
       orderedVertices = orderClockwise(screenVerts);
     }
 
+    const confirmedSlots = this.getConfirmedSlots();
     const pinchModeActive = studioMode === 'box' || studioMode === 'strange';
-    const mappedHands: HandLandmarks2D[] = this.rawHands.map((hand) => {
+    const mappedHands: HandLandmarks2D[] = confirmedSlots.map(({ state }) => {
+      const { hand } = state;
       const pinchProgress =
         pinchModeActive &&
+        !state.coasting &&
+        hand.fingers.pinchRatio3D < PINCH_MAX_3D_RATIO * 1.25 &&
         hand.fingers.indexFromWristRatio >= PINCH_MIN_INDEX_WRIST_RATIO
           ? clamp(
               (PINCH_OPEN_RATIO - hand.fingers.pinchRatio) /
@@ -1135,10 +1540,10 @@ export class HandTrackerEngine {
           : 0;
       return {
         handedness: hand.handedness,
-        points: hand.landmarks.map((pt) => videoLandmarkToScreen(pt.x, pt.y, cover)),
+        points: state.smoothedLandmarks.map((pt) => videoLandmarkToScreen(pt.x, pt.y, cover)),
         pinchProgress,
-        middleExtended: hand.fingers.middleExtended,
-        ringExtended: hand.fingers.ringExtended,
+        middleExtended: state.middleExtendedHeld,
+        ringExtended: state.ringExtendedHeld,
       };
     });
 
@@ -1168,27 +1573,12 @@ export class HandTrackerEngine {
     };
 
     const gunAllowed = studioMode === 'gun';
-    const gunShooters: GunShooterHand[] = this.assignHandSlots().map(({ slot, hand }) => {
-      const idxMcp = videoLandmarkToScreen(
-        hand.landmarks[LM_INDEX_MCP].x,
-        hand.landmarks[LM_INDEX_MCP].y,
-        cover,
-      );
-      const midMcp = videoLandmarkToScreen(
-        hand.landmarks[LM_MIDDLE_MCP].x,
-        hand.landmarks[LM_MIDDLE_MCP].y,
-        cover,
-      );
-      const idxTip = videoLandmarkToScreen(
-        hand.landmarks[LM_INDEX_TIP].x,
-        hand.landmarks[LM_INDEX_TIP].y,
-        cover,
-      );
-      const midTip = videoLandmarkToScreen(
-        hand.landmarks[LM_MIDDLE_TIP].x,
-        hand.landmarks[LM_MIDDLE_TIP].y,
-        cover,
-      );
+    const gunShooters: GunShooterHand[] = this.assignHandSlots().map(({ slot, state }) => {
+      const lm = state.smoothedLandmarks;
+      const idxMcp = videoLandmarkToScreen(lm[LM_INDEX_MCP].x, lm[LM_INDEX_MCP].y, cover);
+      const midMcp = videoLandmarkToScreen(lm[LM_MIDDLE_MCP].x, lm[LM_MIDDLE_MCP].y, cover);
+      const idxTip = videoLandmarkToScreen(lm[LM_INDEX_TIP].x, lm[LM_INDEX_TIP].y, cover);
+      const midTip = videoLandmarkToScreen(lm[LM_MIDDLE_TIP].x, lm[LM_MIDDLE_TIP].y, cover);
 
       const muzzle: Point2D = {
         x: (idxTip.x + midTip.x) * 0.5,
@@ -1215,8 +1605,8 @@ export class HandTrackerEngine {
         muzzle,
         breech,
         aimDir: { x: dx, y: dy },
-        isAiming: gunAllowed && hand.fingers.isFingerGun,
-        thumbPulled: hand.fingers.thumbPulled,
+        isAiming: gunAllowed && state.hand.fingers.isFingerGun,
+        thumbPulled: state.hand.fingers.thumbPulled,
       };
     });
 
@@ -1237,15 +1627,13 @@ export class HandTrackerEngine {
       strangeHands,
       rasengan,
       gunShooters,
-      handCount: this.rawHands.length,
+      handCount: confirmedSlots.length,
       hands: mappedHands,
     };
   }
 
   public resetTracking(): void {
-    this.rawHands = [];
-    this.lastSeenHandsMs = 0;
-    this.onsetConfirmStreak = 0;
+    this.slots = [null, null];
     this.poseHint = 'SHOW HANDS';
     this.smoothedVideoVertices = [];
     this.activePolyCount = 0;

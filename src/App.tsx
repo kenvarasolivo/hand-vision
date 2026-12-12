@@ -1,20 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  ArrowRight,
+  AlertCircle,
+  ArrowLeft,
+  ArrowUpRight,
   Camera,
+  Check,
   Crosshair,
   Flame,
   Frame,
   Orbit,
   RefreshCw,
+  ShieldCheck,
 } from 'lucide-react';
-import {
-  ChromeStar,
-  LiquidChromeBlob,
-  WireframeGlobe,
-  WireframeOrbBackdrop,
-} from './components/ChromeOrnaments';
+import { ModePreviewGraphic, OpticalMark } from './components/ChromeOrnaments';
 import { StudioHUD } from './components/StudioHUD';
 import { FingerGunSystem } from './engine/gunSystem';
 import { HandTrackerEngine } from './engine/handTracker';
@@ -36,6 +34,47 @@ import {
 } from './types';
 
 const STUDIO_MODE_CYCLE: readonly StudioMode[] = ['box', 'strange', 'rasengan', 'gun'];
+
+interface LandingModeInfo {
+  id: StudioMode;
+  title: string;
+  subtitle: string;
+  gesture: string;
+  accent: string;
+}
+
+const LANDING_MODES: readonly LandingModeInfo[] = [
+  {
+    id: 'box',
+    title: '4-Point Portal',
+    subtitle: 'Sculpt layered optical windows between your fingertips',
+    gesture: 'Thumb + index frames portal · Extend middle & ring to stack · Pinch to cycle filters',
+    accent: '#34f585',
+  },
+  {
+    id: 'strange',
+    title: 'Eldritch Rings',
+    subtitle: 'Dual-hand glowing geometric portals with shader cores',
+    gesture: 'Open palms facing forward to conjure dual rotating rings',
+    accent: '#ff9f0a',
+  },
+  {
+    id: 'rasengan',
+    title: 'Rasengan Sphere',
+    subtitle: 'Volumetric spinning energy orb scaled by hand distance',
+    gesture: 'Cup two hands together and pull apart to expand the sphere',
+    accent: '#64d2ff',
+  },
+  {
+    id: 'gun',
+    title: 'Finger Blaster',
+    subtitle: 'Precision gesture-triggered kinetic laser bolts',
+    gesture: 'Aim with index and middle fingers · Drop thumb or flick up to fire',
+    accent: '#ff453a',
+  },
+];
+
+const LOADING_STEPS = ['Camera access', 'WebGL2 shaders', 'Hand tracking'] as const;
 
 const DEFAULT_CONTROLS: StudioControls = {
   studioMode: 'box',
@@ -129,7 +168,8 @@ export const App: React.FC = () => {
   const isRecordingRef = useRef(false);
 
   const [status, setStatus] = useState<AppStatus>('idle');
-  const [loadingStage, setLoadingStage] = useState('Initializing studio pipeline...');
+  const [loadingStage, setLoadingStage] = useState('Preparing spatial studio...');
+  const [loadingStep, setLoadingStep] = useState<0 | 1 | 2>(0);
   const [error, setError] = useState<AppError | null>(null);
   const [controls, setControls] = useState<StudioControls>(DEFAULT_CONTROLS);
   const [telemetry, setTelemetry] = useState<TelemetryState>(INITIAL_TELEMETRY);
@@ -230,9 +270,16 @@ export const App: React.FC = () => {
     gunSystemRef.current.clear();
   }, [stopRecording]);
 
+  const exitSession = useCallback(() => {
+    cleanupSession();
+    setError(null);
+    setStatus('idle');
+  }, [cleanupSession]);
+
   const startSession = useCallback(async () => {
     cleanupSession();
     setError(null);
+    setLoadingStep(0);
     setStatus('loading');
 
     const probeCanvas = document.createElement('canvas');
@@ -261,7 +308,8 @@ export const App: React.FC = () => {
 
     let stream: MediaStream;
     try {
-      setLoadingStage('Requesting webcam access...');
+      setLoadingStep(0);
+      setLoadingStage('Requesting camera permission...');
       stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: 'user',
@@ -343,7 +391,8 @@ export const App: React.FC = () => {
     }
 
     try {
-      setLoadingStage('Compiling WebGL2 portal, Dual Strange & Rasengan shaders...');
+      setLoadingStep(1);
+      setLoadingStage('Compiling WebGL2 optical shaders...');
       syncCanvasSize();
       rendererRef.current = new WebGLPortalRenderer(glCanvas);
     } catch (err) {
@@ -360,7 +409,8 @@ export const App: React.FC = () => {
 
     let delegate: 'GPU' | 'CPU' = 'GPU';
     try {
-      setLoadingStage('Loading MediaPipe Hand Landmarker (WASM & model)...');
+      setLoadingStep(2);
+      setLoadingStage('Loading hand tracking model...');
       const tracker = new HandTrackerEngine();
       delegate = await tracker.initialize();
       trackerRef.current = tracker;
@@ -445,8 +495,8 @@ export const App: React.FC = () => {
           cfg = controlsRef.current;
           const label =
             geometry.colorStepTriggered > 0
-              ? `RIGHT PINCH → [${preset.key}] ${preset.name.toUpperCase()}`
-              : `LEFT PINCH ← [${preset.key}] ${preset.name.toUpperCase()}`;
+              ? `Next Filter · ${preset.name}`
+              : `Previous Filter · ${preset.name}`;
           showToast(label);
         }
       } else {
@@ -783,12 +833,26 @@ export const App: React.FC = () => {
     };
   }, [cleanupSession]);
 
+  const activePreset = BW_PRESETS.find((p) => p.id === controls.bwMode) ?? BW_PRESETS[0];
+  const activeModeInfo =
+    LANDING_MODES.find((m) => m.id === controls.studioMode) ?? LANDING_MODES[0];
+  const stageAccent =
+    controls.studioMode === 'box' || controls.studioMode === 'strange'
+      ? activePreset.accent
+      : activeModeInfo.accent;
+
   return (
-    <main className="studio-viewport" ref={stageRef}>
+    <main
+      className="studio-viewport"
+      ref={stageRef}
+      style={{ '--stage-accent': stageAccent } as React.CSSProperties}
+    >
       <video ref={videoRef} className="hidden-video" playsInline muted autoPlay />
 
       <canvas ref={glCanvasRef} className="stage-canvas gl-canvas" />
       <canvas ref={overlayCanvasRef} className="stage-canvas skeleton-canvas" />
+
+      {snapshotFlash && <div className="shutter-flash" aria-hidden="true" />}
 
       {status === 'running' && (
         <StudioHUD
@@ -799,277 +863,207 @@ export const App: React.FC = () => {
           onUpdateControls={updateControls}
           onSnapshot={handleSnapshot}
           onToggleRecord={handleToggleRecord}
+          onExit={exitSession}
         />
       )}
 
       {status === 'idle' && (
         <div className="overlay-screen">
-          <div className="cosmic-backdrop" aria-hidden="true">
-            <div className="aurora-orb aurora-1" />
-            <div className="aurora-orb aurora-2" />
-            <div className="aurora-orb aurora-3" />
-            <div className="perspective-grid" />
-            <WireframeOrbBackdrop className="wireframe-orb-bg" />
-            <div className="lens-flare flare-top-left" />
-            <div className="lens-flare flare-mid-right" />
+          <div className="ambient-backdrop" aria-hidden="true">
+            <div className="ambient-glow ambient-glow-primary" />
+            <div className="ambient-glow ambient-glow-secondary" />
           </div>
 
-          <div className="hero-shell">
-            <LiquidChromeBlob className="hero-chrome-blob" />
-            <ChromeStar size={34} className="hero-floating-star star-a" />
-            <ChromeStar size={18} className="hero-floating-star star-b" />
-
-            <div className="studio-card hero-card">
-              <div className="card-header-strip">
-                <div className="header-left-cluster">
-                  <span className="window-dots" aria-hidden="true">
-                    <span className="win-dot" />
-                    <span className="win-dot" />
-                    <span className="win-dot" />
-                  </span>
-                  <span className="hud-brand">
-                    <ChromeStar size={14} className="brand-star" />
-                    <span>SYS_OPTICS // v2.4</span>
-                  </span>
-                </div>
-                <div className="header-right-cluster">
-                  <span className="hud-chip hud-chip-holo">WEBGL2 + MEDIAPIPE</span>
-                  <span className="hud-chip">60 FPS</span>
-                </div>
+          <div className="welcome-shell">
+            <header className="welcome-nav">
+              <div className="brand-lockup">
+                <span className="brand-icon-badge">
+                  <OpticalMark size={18} />
+                </span>
+                <span className="brand-name">Hand Vision</span>
               </div>
+              <div className="nav-meta-pills">
+                <span className="meta-pill">WebGL2</span>
+                <span className="meta-pill">60 fps</span>
+              </div>
+            </header>
 
-              <div className="hero-bento">
-                {/* Left Column: Chrome Title, Holographic Preview & Filter Orbs */}
-                <div className="hero-primary-col">
-                  <div className="hero-eyebrow">
-                    <span>// Y2K LIQUID CHROME INTERFACE</span>
-                    <span className="eyebrow-dots" aria-hidden="true">
-                      ••••
-                    </span>
+            <div className="welcome-grid">
+              <section className="welcome-hero">
+                <div className="hero-copy">
+                  <h1 className="hero-title">
+                    Sculpt light and portals with your hands.
+                  </h1>
+                  <p className="hero-subtitle">
+                    Real-time spatial optics powered by on-device hand tracking and custom
+                    WebGL2 shaders.
+                  </p>
+                </div>
+
+                {/* Interactive Optical Stage Preview */}
+                <div className="stage-preview-card">
+                  <div className="stage-preview-canvas">
+                    <div className="stage-preview-glow" aria-hidden="true" />
+                    <ModePreviewGraphic mode={controls.studioMode} accent={stageAccent} />
+                    <div className="stage-preview-caption">
+                      <span className="stage-caption-mode">{activeModeInfo.title}</span>
+                      {(controls.studioMode === 'box' || controls.studioMode === 'strange') && (
+                        <>
+                          <span className="stage-caption-dot" aria-hidden="true" />
+                          <span className="stage-caption-filter">{activePreset.name}</span>
+                        </>
+                      )}
+                    </div>
                   </div>
 
-                  <h1 className="chrome-hero-title" data-text="HAND.VISION">
-                    HAND.VISION
-                  </h1>
-
-                  <p className="card-desc">
-                    Sculpt live optical portals in mid-air. Real-time WebGL2 shaders,
-                    holographic chrome filters &amp; multi-finger spatial tracking.
-                  </p>
-
-                  {/* Holographic Slab Preview */}
-                  <div className="holo-preview-slab">
-                    <div className="holo-sheen" aria-hidden="true" />
-                    <div className="gesture-frame">
-                      <ChromeStar size={14} className="gesture-corner tl" />
-                      <ChromeStar size={14} className="gesture-corner tr" />
-                      <ChromeStar size={14} className="gesture-corner bl" />
-                      <ChromeStar size={14} className="gesture-corner br" />
-                      <div className="gesture-frame-inner">
-                        <span className="gesture-tag">
-                          {BW_PRESETS[controls.bwMode].name.toUpperCase()}
-                        </span>
-                        <span className="gesture-sub">4-FINGER OPTICAL PORTAL</span>
-                      </div>
-                    </div>
-
-                    {/* Interactive Gradient Studies Filter Orbs */}
-                    <div className="gradient-studies-bar">
-                      <span className="studies-label">FILTERS</span>
-                      <div className="studies-orbs">
+                  {controls.studioMode === 'box' || controls.studioMode === 'strange' ? (
+                    <div className="swatch-dock">
+                      <span className="swatch-dock-label">Optical Look</span>
+                      <div className="swatch-rail" role="radiogroup" aria-label="Optical filter preset">
                         {BW_PRESETS.map((preset) => {
                           const selected = controls.bwMode === preset.id;
                           return (
                             <button
                               key={preset.id}
                               type="button"
-                              className={`study-orb-btn ${selected ? 'selected' : ''}`}
-                              style={{ background: preset.swatch }}
+                              role="radio"
+                              aria-checked={selected}
+                              className={`swatch-btn ${selected ? 'selected' : ''}`}
                               onClick={() =>
                                 updateControls({ bwMode: preset.id as BwModeId })
                               }
-                              title={`Start with ${preset.name}: ${preset.description}`}
-                              aria-label={`Select ${preset.name} filter`}
-                            />
+                              title={`${preset.name} — ${preset.description}`}
+                              aria-label={preset.name}
+                            >
+                              <span
+                                className="swatch-core"
+                                style={{ background: preset.swatch }}
+                              />
+                            </button>
                           );
                         })}
                       </div>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="swatch-dock swatch-dock-note">
+                      <span className="swatch-dock-label">Gesture</span>
+                      <span className="swatch-dock-hint">{activeModeInfo.gesture}</span>
+                    </div>
+                  )}
+                </div>
 
-                  <button type="button" className="primary-btn" onClick={startSession}>
-                    <span className="primary-btn-sheen" aria-hidden="true" />
-                    <Camera size={16} />
-                    <span>Initialize Optics // Enable Camera</span>
-                    <ArrowRight size={15} />
+                <div className="hero-actions">
+                  <button type="button" className="cta-button" onClick={startSession}>
+                    <Camera size={18} strokeWidth={2} />
+                    <span>Launch Studio</span>
+                    <ArrowUpRight size={17} strokeWidth={2} className="cta-arrow" />
                   </button>
+
+                  <p className="privacy-note">
+                    <ShieldCheck size={14} strokeWidth={1.9} />
+                    <span>Camera runs locally on your device. No video is ever uploaded.</span>
+                  </p>
+                </div>
+              </section>
+
+              <section className="modes-panel" aria-label="Studio modes">
+                <div className="modes-panel-header">
+                  <h2 className="modes-panel-title">Studio Modes</h2>
+                  <span className="modes-panel-count">4 Modes</span>
                 </div>
 
-                {/* Right Column: System Overview Glass Panel */}
-                <div className="hero-overview-col">
-                  <div className="overview-panel">
-                    <div className="overview-head">
-                      <div>
-                        <div className="overview-kicker">SYSTEM OVERVIEW</div>
-                        <div className="overview-sub">
-                          4 DEDICATED MODES · ZERO POSE CONFLICT
-                        </div>
-                      </div>
-                      <WireframeGlobe size={22} className="overview-globe" />
-                    </div>
-
-                    <div className="overview-list">
+                <div className="mode-cards-list">
+                  {LANDING_MODES.map((item) => {
+                    const isSelected = controls.studioMode === item.id;
+                    const Icon =
+                      item.id === 'box'
+                        ? Frame
+                        : item.id === 'strange'
+                          ? Flame
+                          : item.id === 'rasengan'
+                            ? Orbit
+                            : Crosshair;
+                    return (
                       <button
+                        key={item.id}
                         type="button"
-                        className={`overview-row ${controls.studioMode === 'box' ? 'selected' : ''}`}
-                        onClick={() => updateControls({ studioMode: 'box' })}
+                        aria-pressed={isSelected}
+                        className={`mode-select-card ${isSelected ? 'selected' : ''}`}
+                        onClick={() => updateControls({ studioMode: item.id })}
+                        style={{ '--card-accent': item.accent } as React.CSSProperties}
                       >
-                        <span className="overview-num">01</span>
-                        <div className="overview-copy">
-                          <span className="overview-name">
-                            <Frame size={12} /> 4-PT BOX
-                          </span>
-                          <span className="overview-detail">
-                            Thumb+Index portal · Middle &amp; Ring stack 3 filters · Air-pinch L/R
-                          </span>
-                        </div>
-                        <ArrowRight size={13} className="overview-arrow" />
+                        <span className="mode-card-icon">
+                          <Icon size={17} strokeWidth={1.9} />
+                        </span>
+                        <span className="mode-card-content">
+                          <span className="mode-card-title">{item.title}</span>
+                          <span className="mode-card-desc">{item.gesture}</span>
+                        </span>
+                        <span className="mode-card-check" aria-hidden="true">
+                          {isSelected && <Check size={14} strokeWidth={2.5} />}
+                        </span>
                       </button>
-
-                      <button
-                        type="button"
-                        className={`overview-row ${controls.studioMode === 'strange' ? 'selected' : ''}`}
-                        onClick={() => updateControls({ studioMode: 'strange' })}
-                      >
-                        <span className="overview-num">02</span>
-                        <div className="overview-copy">
-                          <span className="overview-name">
-                            <Flame size={12} /> DR. STRANGE
-                          </span>
-                          <span className="overview-detail">
-                            Dual-hand fiery Eldritch rings with optical shader cores
-                          </span>
-                        </div>
-                        <ArrowRight size={13} className="overview-arrow" />
-                      </button>
-
-                      <button
-                        type="button"
-                        className={`overview-row ${controls.studioMode === 'rasengan' ? 'selected' : ''}`}
-                        onClick={() => updateControls({ studioMode: 'rasengan' })}
-                      >
-                        <span className="overview-num">03</span>
-                        <div className="overview-copy">
-                          <span className="overview-name">
-                            <Orbit size={12} /> RASENGAN
-                          </span>
-                          <span className="overview-detail">
-                            2-hand 3D swirling chakra orb that scales with palm distance
-                          </span>
-                        </div>
-                        <ArrowRight size={13} className="overview-arrow" />
-                      </button>
-
-                      <button
-                        type="button"
-                        className={`overview-row ${controls.studioMode === 'gun' ? 'selected' : ''}`}
-                        onClick={() => updateControls({ studioMode: 'gun' })}
-                      >
-                        <span className="overview-num">04</span>
-                        <div className="overview-copy">
-                          <span className="overview-name">
-                            <Crosshair size={12} /> FINGER GUN
-                          </span>
-                          <span className="overview-detail">
-                            2-finger laser blaster · Drop thumb or flick up to fire
-                          </span>
-                        </div>
-                        <ArrowRight size={13} className="overview-arrow" />
-                      </button>
-                    </div>
-
-                    <div className="overview-footer">
-                      <div className="barcode-strip" aria-hidden="true" />
-                      <div className="overview-meta-row">
-                        <span>DS.2026 // LIQUID CHROME</span>
-                        <ChromeStar size={12} />
-                      </div>
-                    </div>
-                  </div>
+                    );
+                  })}
                 </div>
-              </div>
+              </section>
             </div>
           </div>
         </div>
       )}
 
       {status === 'loading' && (
-        <div className="overlay-screen">
-          <div className="cosmic-backdrop" aria-hidden="true">
-            <div className="aurora-orb aurora-1" />
-            <div className="aurora-orb aurora-2" />
-            <WireframeOrbBackdrop className="wireframe-orb-bg" />
+        <div className="overlay-screen overlay-centered">
+          <div className="ambient-backdrop" aria-hidden="true">
+            <div className="ambient-glow ambient-glow-primary" />
           </div>
-          <div className="studio-card compact-card">
-            <div className="card-header-strip">
-              <div className="header-left-cluster">
-                <span className="window-dots" aria-hidden="true">
-                  <span className="win-dot" />
-                  <span className="win-dot" />
-                  <span className="win-dot" />
-                </span>
-                <span className="hud-brand">
-                  <ChromeStar size={14} className="brand-star" />
-                  <span className="chrome-wordmark">HAND.VISION</span>
-                </span>
-              </div>
-              <span className="hud-chip hud-chip-warn">BOOTING</span>
+
+          <div className="status-sheet" role="status" aria-live="polite">
+            <div className="spinner-ring" aria-hidden="true">
+              <OpticalMark size={22} className="spinner-mark" />
             </div>
-            <div className="card-body center-body">
-              <div className="chrome-loader-ring" aria-hidden="true">
-                <ChromeStar size={20} className="loader-star" />
-              </div>
-              <p className="loading-stage">{loadingStage}</p>
-              <p className="loading-sub">
-                Loading MediaPipe Hand Landmarker WASM &amp; compiling WebGL2 liquid
-                chrome shaders.
-              </p>
-            </div>
+            <h2 className="status-title">Starting Studio</h2>
+            <p className="status-subtitle">{loadingStage}</p>
+
+            <ol className="loading-steps" aria-label="Initialization progress">
+              {LOADING_STEPS.map((stepLabel, idx) => {
+                const state =
+                  idx < loadingStep ? 'done' : idx === loadingStep ? 'active' : 'pending';
+                return (
+                  <li key={stepLabel} className={`loading-step ${state}`}>
+                    <span className="loading-step-dot" aria-hidden="true">
+                      {state === 'done' && <Check size={10} strokeWidth={3} />}
+                    </span>
+                    <span>{stepLabel}</span>
+                  </li>
+                );
+              })}
+            </ol>
           </div>
         </div>
       )}
 
       {status === 'error' && error && (
-        <div className="overlay-screen">
-          <div className="cosmic-backdrop" aria-hidden="true">
-            <div className="aurora-orb aurora-1" />
-            <div className="aurora-orb aurora-3" />
+        <div className="overlay-screen overlay-centered">
+          <div className="ambient-backdrop" aria-hidden="true">
+            <div className="ambient-glow ambient-glow-error" />
           </div>
-          <div className="studio-card compact-card">
-            <div className="card-header-strip">
-              <div className="header-left-cluster">
-                <span className="window-dots" aria-hidden="true">
-                  <span className="win-dot" />
-                  <span className="win-dot" />
-                  <span className="win-dot" />
-                </span>
-                <span className="hud-brand">
-                  <span className="hud-brand-dot error-dot" />
-                  <span className="chrome-wordmark">HAND.VISION</span>
-                </span>
-              </div>
-              <span className="hud-chip hud-chip-err">FAULT</span>
+
+          <div className="status-sheet" role="alert">
+            <div className="error-icon-well">
+              <AlertCircle size={26} strokeWidth={1.8} />
             </div>
-            <div className="card-body center-body">
-              <div className="error-badge-orb">
-                <AlertTriangle size={24} className="error-icon" />
-              </div>
-              <h2 className="error-title">{error.title}</h2>
-              <p className="card-desc">{error.message}</p>
-              <button type="button" className="primary-btn" onClick={startSession}>
-                <span className="primary-btn-sheen" aria-hidden="true" />
-                <RefreshCw size={15} />
-                <span>Retry Initialization</span>
+            <h2 className="status-title">{error.title}</h2>
+            <p className="status-subtitle">{error.message}</p>
+
+            <div className="status-actions">
+              <button type="button" className="cta-button" onClick={startSession}>
+                <RefreshCw size={16} strokeWidth={2} />
+                <span>Try Again</span>
+              </button>
+              <button type="button" className="secondary-button" onClick={exitSession}>
+                <ArrowLeft size={16} strokeWidth={2} />
+                <span>Back to Overview</span>
               </button>
             </div>
           </div>

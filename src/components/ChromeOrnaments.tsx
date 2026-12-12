@@ -1,133 +1,175 @@
 import React from 'react';
+import { StudioMode } from '../types';
 
 interface IconProps {
   size?: number;
   className?: string;
 }
 
-/** Iconic Y2K beveled 4-point chrome star flare */
-export const ChromeStar: React.FC<IconProps> = ({ size = 18, className = '' }) => (
+/** Minimal optical aperture & viewfinder emblem */
+export const OpticalMark: React.FC<IconProps> = ({ size = 20, className = '' }) => (
   <svg
     width={size}
     height={size}
-    viewBox="0 0 32 32"
+    viewBox="0 0 24 24"
     fill="none"
     className={className}
     aria-hidden="true"
   >
-    <defs>
-      <linearGradient id="hv-chrome-star" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#ffffff" />
-        <stop offset="35%" stopColor="#b9d6ff" />
-        <stop offset="65%" stopColor="#8b7dff" />
-        <stop offset="100%" stopColor="#f4f8ff" />
-      </linearGradient>
-    </defs>
     <path
-      d="M16 1C17.4 10.6 21.4 14.6 31 16C21.4 17.4 17.4 21.4 16 31C14.6 21.4 10.6 17.4 1 16C10.6 14.6 14.6 10.6 16 1Z"
-      fill="url(#hv-chrome-star)"
-    />
-    <path
-      d="M16 4.5C16.9 11.4 20.6 15.1 27.5 16C20.6 16.9 16.9 20.6 16 27.5C15.1 20.6 11.4 16.9 4.5 16C11.4 15.1 15.1 11.4 16 4.5Z"
-      fill="#ffffff"
-      fillOpacity="0.65"
-    />
-  </svg>
-);
-
-/** Y2K wireframe globe emblem */
-export const WireframeGlobe: React.FC<IconProps> = ({ size = 20, className = '' }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 32 32"
-    fill="none"
-    className={className}
-    aria-hidden="true"
-  >
-    <circle cx="16" cy="16" r="13.5" stroke="currentColor" strokeWidth="1.15" />
-    <ellipse cx="16" cy="16" rx="6.5" ry="13.5" stroke="currentColor" strokeWidth="1.05" />
-    <ellipse cx="16" cy="16" rx="13.5" ry="5.5" stroke="currentColor" strokeWidth="1.05" />
-    <line x1="16" y1="2.5" x2="16" y2="29.5" stroke="currentColor" strokeWidth="0.95" />
-    <line x1="2.5" y1="16" x2="29.5" y2="16" stroke="currentColor" strokeWidth="0.95" />
-  </svg>
-);
-
-/** Sculptural liquid mercury blob with iridescent chrome reflections for the hero shell */
-export const LiquidChromeBlob: React.FC<{ className?: string }> = ({ className = '' }) => (
-  <svg
-    viewBox="0 0 260 240"
-    fill="none"
-    className={className}
-    aria-hidden="true"
-  >
-    <defs>
-      <radialGradient id="blob-body" cx="35%" cy="28%" r="72%">
-        <stop offset="0%" stopColor="#ffffff" stopOpacity="0.95" />
-        <stop offset="18%" stopColor="#c9e7ff" stopOpacity="0.88" />
-        <stop offset="40%" stopColor="#4c5ce8" stopOpacity="0.72" />
-        <stop offset="68%" stopColor="#14142b" stopOpacity="0.95" />
-        <stop offset="86%" stopColor="#9c6bff" stopOpacity="0.85" />
-        <stop offset="100%" stopColor="#7cf0ff" stopOpacity="0.95" />
-      </radialGradient>
-      <linearGradient id="blob-rim" x1="20" y1="15" x2="240" y2="225" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#ffffff" />
-        <stop offset="28%" stopColor="#6be8ff" />
-        <stop offset="56%" stopColor="#c084fc" />
-        <stop offset="82%" stopColor="#fde68a" />
-        <stop offset="100%" stopColor="#ffffff" />
-      </linearGradient>
-      <radialGradient id="blob-spec" cx="50%" cy="50%" r="50%">
-        <stop offset="0%" stopColor="#ffffff" stopOpacity="0.95" />
-        <stop offset="60%" stopColor="#d8f0ff" stopOpacity="0.35" />
-        <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-      </radialGradient>
-      <filter id="blob-glow" x="-20%" y="-20%" width="140%" height="140%">
-        <feGaussianBlur stdDeviation="8" result="blur" />
-        <feMerge>
-          <feMergeNode in="blur" />
-          <feMergeNode in="SourceGraphic" />
-        </feMerge>
-      </filter>
-    </defs>
-
-    {/* Organic liquid mercury silhouette */}
-    <path
-      d="M126 24C166 14 218 28 228 66C236 96 196 112 190 132C184 152 232 162 218 194C204 226 154 228 112 212C70 196 28 176 22 128C16 80 54 40 94 30C106 27 116 26 126 24Z"
-      fill="url(#blob-body)"
-      stroke="url(#blob-rim)"
-      strokeWidth="2.5"
-      filter="url(#blob-glow)"
-    />
-    {/* Specular glass curves */}
-    <path
-      d="M54 114C50 78 86 48 134 44C158 42 184 48 198 62"
-      stroke="url(#blob-rim)"
-      strokeWidth="3.2"
+      d="M4.75 8.5V6.75C4.75 5.64543 5.64543 4.75 6.75 4.75H8.5M15.5 4.75H17.25C18.3546 4.75 19.25 5.64543 19.25 6.75V8.5M19.25 15.5V17.25C19.25 18.3546 18.3546 19.25 17.25 19.25H15.5M8.5 19.25H6.75C5.64543 19.25 4.75 18.3546 4.75 17.25V15.5"
+      stroke="currentColor"
+      strokeWidth="1.65"
       strokeLinecap="round"
-      strokeOpacity="0.72"
+      strokeLinejoin="round"
+      strokeOpacity="0.88"
     />
-    <ellipse cx="96" cy="78" rx="34" ry="15" transform="rotate(-24 96 78)" fill="url(#blob-spec)" />
-    <ellipse cx="174" cy="184" rx="22" ry="9" transform="rotate(-18 174 184)" fill="url(#blob-spec)" opacity="0.7" />
-    {/* Floating satellite mercury droplets */}
-    <circle cx="228" cy="126" r="10" fill="url(#blob-body)" stroke="url(#blob-rim)" strokeWidth="1.5" />
-    <circle cx="225" cy="123" r="3" fill="#ffffff" />
-    <circle cx="66" cy="24" r="14" fill="url(#blob-body)" stroke="url(#blob-rim)" strokeWidth="1.6" />
-    <circle cx="62" cy="20" r="4" fill="#ffffff" />
+    <circle
+      cx="12"
+      cy="12"
+      r="3.25"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeOpacity="0.95"
+    />
+    <circle cx="12" cy="12" r="1.15" fill="currentColor" />
   </svg>
 );
 
-/** Large subtle wireframe sphere backdrop ornament */
-export const WireframeOrbBackdrop: React.FC<{ className?: string }> = ({ className = '' }) => (
-  <svg viewBox="0 0 320 320" fill="none" className={className} aria-hidden="true">
-    <circle cx="160" cy="160" r="148" stroke="currentColor" strokeWidth="0.9" strokeOpacity="0.45" />
-    <ellipse cx="160" cy="160" rx="115" ry="148" stroke="currentColor" strokeWidth="0.8" strokeOpacity="0.35" />
-    <ellipse cx="160" cy="160" rx="72" ry="148" stroke="currentColor" strokeWidth="0.8" strokeOpacity="0.32" />
-    <ellipse cx="160" cy="160" rx="28" ry="148" stroke="currentColor" strokeWidth="0.75" strokeOpacity="0.28" />
-    <ellipse cx="160" cy="160" rx="148" ry="110" stroke="currentColor" strokeWidth="0.8" strokeOpacity="0.3" />
-    <ellipse cx="160" cy="160" rx="148" ry="64" stroke="currentColor" strokeWidth="0.8" strokeOpacity="0.32" />
-    <ellipse cx="160" cy="160" rx="148" ry="22" stroke="currentColor" strokeWidth="0.75" strokeOpacity="0.3" />
-    <line x1="12" y1="160" x2="308" y2="160" stroke="currentColor" strokeWidth="0.8" strokeOpacity="0.3" />
-    <line x1="160" y1="12" x2="160" y2="308" stroke="currentColor" strokeWidth="0.8" strokeOpacity="0.3" />
-  </svg>
-);
+interface ModePreviewGraphicProps {
+  mode: StudioMode;
+  accent: string;
+}
+
+/** Precision interactive optical preview illustration for the landing stage */
+export const ModePreviewGraphic: React.FC<ModePreviewGraphicProps> = ({ mode, accent }) => {
+  if (mode === 'box') {
+    return (
+      <svg
+        viewBox="0 0 320 180"
+        fill="none"
+        className="preview-svg preview-svg-box"
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id="portal-fill" x1="68" y1="34" x2="252" y2="146" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor={accent} stopOpacity="0.22" />
+            <stop offset="50%" stopColor="#ffffff" stopOpacity="0.06" />
+            <stop offset="100%" stopColor={accent} stopOpacity="0.16" />
+          </linearGradient>
+        </defs>
+        {/* Subtle depth layer behind */}
+        <rect
+          x="88"
+          y="24"
+          width="144"
+          height="96"
+          rx="12"
+          stroke="rgba(255,255,255,0.14)"
+          strokeWidth="1"
+          strokeDasharray="3 4"
+        />
+        {/* Main 4-point optical portal */}
+        <rect
+          x="68"
+          y="42"
+          width="184"
+          height="104"
+          rx="14"
+          fill="url(#portal-fill)"
+          stroke={accent}
+          strokeOpacity="0.72"
+          strokeWidth="1.25"
+        />
+        {/* Inner optical framing guides */}
+        <line x1="160" y1="54" x2="160" y2="134" stroke="rgba(255,255,255,0.14)" strokeWidth="0.75" />
+        <line x1="82" y1="94" x2="238" y2="94" stroke="rgba(255,255,255,0.14)" strokeWidth="0.75" />
+        {/* 4 Fingertip anchor nodes */}
+        {[
+          [68, 42],
+          [252, 42],
+          [68, 146],
+          [252, 146],
+        ].map(([cx, cy], idx) => (
+          <g key={idx}>
+            <circle cx={cx} cy={cy} r="7" fill="rgba(0,0,0,0.6)" stroke={accent} strokeWidth="1.2" />
+            <circle cx={cx} cy={cy} r="2.2" fill="#ffffff" />
+          </g>
+        ))}
+      </svg>
+    );
+  }
+
+  if (mode === 'strange') {
+    return (
+      <svg
+        viewBox="0 0 320 180"
+        fill="none"
+        className="preview-svg preview-svg-strange"
+        aria-hidden="true"
+      >
+        {[106, 214].map((cx, idx) => (
+          <g key={idx} className={idx === 0 ? 'preview-spin-cw' : 'preview-spin-ccw'} style={{ transformOrigin: `${cx}px 90px` }}>
+            <circle cx={cx} cy="90" r="44" stroke="#FFB340" strokeOpacity="0.65" strokeWidth="1.25" />
+            <circle cx={cx} cy="90" r="35" stroke="#FF9F0A" strokeOpacity="0.45" strokeWidth="1" strokeDasharray="4 4" />
+            <rect
+              x={cx - 24}
+              y={90 - 24}
+              width="48"
+              height="48"
+              rx="2"
+              stroke="#FFD60A"
+              strokeOpacity="0.48"
+              strokeWidth="1"
+              transform={`rotate(45 ${cx} 90)`}
+            />
+            <circle cx={cx} cy="90" r="14" fill={accent} fillOpacity="0.18" stroke="#FFFFFF" strokeOpacity="0.55" strokeWidth="1" />
+          </g>
+        ))}
+      </svg>
+    );
+  }
+
+  if (mode === 'rasengan') {
+    return (
+      <svg
+        viewBox="0 0 320 180"
+        fill="none"
+        className="preview-svg preview-svg-rasengan"
+        aria-hidden="true"
+      >
+        <defs>
+          <radialGradient id="rasengan-core" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.92" />
+            <stop offset="32%" stopColor="#64D2FF" stopOpacity="0.55" />
+            <stop offset="70%" stopColor="#0A84FF" stopOpacity="0.18" />
+            <stop offset="100%" stopColor="#0A84FF" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+        <circle cx="160" cy="90" r="62" fill="url(#rasengan-core)" />
+        <g className="preview-spin-cw" style={{ transformOrigin: '160px 90px' }}>
+          <ellipse cx="160" cy="90" rx="48" ry="18" stroke="#64D2FF" strokeOpacity="0.7" strokeWidth="1.15" transform="rotate(-24 160 90)" />
+          <ellipse cx="160" cy="90" rx="48" ry="18" stroke="#FFFFFF" strokeOpacity="0.5" strokeWidth="1" transform="rotate(34 160 90)" />
+          <ellipse cx="160" cy="90" rx="44" ry="26" stroke="#0A84FF" strokeOpacity="0.6" strokeWidth="1" transform="rotate(82 160 90)" />
+        </g>
+        <circle cx="160" cy="90" r="14" fill="#FFFFFF" fillOpacity="0.9" />
+      </svg>
+    );
+  }
+
+  return (
+    <svg
+      viewBox="0 0 320 180"
+      fill="none"
+      className="preview-svg preview-svg-gun"
+      aria-hidden="true"
+    >
+      <line x1="48" y1="90" x2="272" y2="90" stroke="rgba(255,69,58,0.22)" strokeWidth="1" />
+      <line x1="160" y1="24" x2="160" y2="156" stroke="rgba(255,69,58,0.22)" strokeWidth="1" />
+      <circle cx="160" cy="90" r="46" stroke="rgba(255,255,255,0.22)" strokeWidth="1" strokeDasharray="3 5" />
+      <circle cx="160" cy="90" r="24" stroke="#FF453A" strokeOpacity="0.85" strokeWidth="1.35" />
+      <path d="M160 56V70M160 110V124M126 90H140M180 90H194" stroke="#FFFFFF" strokeWidth="1.4" strokeLinecap="round" />
+      <circle cx="160" cy="90" r="3" fill="#FF453A" />
+    </svg>
+  );
+};
